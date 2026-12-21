@@ -5346,7 +5346,8 @@ def kruskalwallis(
     """Kruskal-Wallis test (independent-groups, rank-based one-way) with
     optional PPI correction.
 
-    Uncorrected: ``scipy.stats.kruskal(*groups)``.
+    Uncorrected: ``scipy.stats.kruskal(*groups)``. With human labels and
+    all judge scores tied, the raw statistic and p-value are NaN.
 
     Kruskal-Wallis ranks ALL observations together in one pooled sample —
     unlike Friedman's within-subject ranks, this pooled rank does NOT
@@ -5454,8 +5455,15 @@ def kruskalwallis(
     k = len(groups)
     n_total_obs = int(sum(len(g) for g in groups))
 
-    res = _scipy_stats.kruskal(*groups)
-    h_stat, p_val = float(res.statistic), float(res.pvalue)
+    # With all judge scores tied, the rank tie correction is zero. The raw
+    # test is undefined, but human labels can still distinguish the groups.
+    if groups_lab is not None and all(
+        g.size and np.all(g == groups[0][0]) for g in groups
+    ):
+        h_stat = p_val = np.nan
+    else:
+        res = _scipy_stats.kruskal(*groups)
+        h_stat, p_val = float(res.statistic), float(res.pvalue)
     df = float(k - 1)
 
     pairs = [(a, b) for a in range(k) for b in range(a + 1, k)]
