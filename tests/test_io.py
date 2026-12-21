@@ -233,6 +233,62 @@ def test_from_dataframe_repair_false_keeps_partial_run_missing_slots():
     assert np.isnan(result.scores[b_idx, i2_idx, 1])
 
 
+@pytest.mark.parametrize("with_model", [False, True])
+@pytest.mark.parametrize("with_evaluator", [False, True])
+def test_strict_design_accepts_partial_runs_even_when_first_run_is_missing(
+    with_model, with_evaluator
+):
+    df = pd.DataFrame(
+        [
+            {"prompt": p, "input": i, "run": r, "score": r + (i == "y")}
+            for p in ["A", "B"]
+            for i in ["x", "y"]
+            for r in range(3)
+            if (p, i, r) != ("B", "y", 0)
+        ]
+    )
+    if with_model:
+        df = pd.concat([df.assign(model=m) for m in ["m1", "m2"]])
+    if with_evaluator:
+        df["evaluator"] = "accuracy"
+
+    result, report = es.from_dataframe(df, repair=False, return_report=True)
+
+    assert report.run_nan_values_filled == 0
+    if with_model:
+        result = result.get_model_result("m2")
+    assert np.isnan(result.scores).sum() == 1
+    np.testing.assert_equal(result.scores[1, 1].ravel(), [np.nan, 2, 3])
+
+
+@pytest.mark.parametrize("with_model", [False, True])
+@pytest.mark.parametrize("with_runs", [False, True])
+def test_strict_design_checks_every_evaluator(with_model, with_runs):
+    df = pd.DataFrame(
+        [
+            {"prompt": p, "input": i, "evaluator": e, "score": float(i == "x")}
+            for p in ["A", "B"]
+            for i in ["x", "y"]
+            for e in ["accuracy", "format"]
+        ]
+    )
+    if with_model:
+        df = pd.concat([df.assign(model=m) for m in ["m1", "m2"]])
+    missing = (df.prompt == "B") & (df.input == "y") & (df.evaluator == "format")
+    if with_model:
+        missing &= df.model == "m2"
+    df = df[~missing]
+    if with_runs:
+        df = pd.concat([df.assign(run=r) for r in range(3)])
+
+    with pytest.raises(es.MissingCellsError) as exc:
+        es.from_dataframe(df)
+    if with_model:
+        assert "model 'm2'" in str(exc.value)
+    assert exc.value.missing == [("B", "y")]
+    assert es.from_dataframe(df, strict_complete_design=False).has_missing
+
+
 def test_from_dataframe_alias_columns_are_supported_for_multimodel_runs_evals():
     rows = []
     for model in ["m1", "m2"]:

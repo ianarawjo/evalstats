@@ -64,7 +64,8 @@ def from_dataframe(
     repair : bool
         When True, apply soft repairs (duplicate averaging and run-slot fill).
     strict_complete_design : bool
-        When True, require every prompt/input combination; otherwise allow NaN.
+        When True, require at least one scored run for each prompt/input
+        combination per model and evaluator. Otherwise allow missing cells.
     return_report : bool
         When True, return ``(result, DataLoadReport)``.
     """
@@ -281,7 +282,7 @@ def _pivot_single_model(
                 for k in range(K):
                     report.run_nan_values_filled += _fill_missing_runs(scores[:, :, :, k])
             _check_missing(
-                scores[:, :, 0, 0],
+                scores,
                 template_labels,
                 input_labels,
                 strict_complete_design=strict_complete_design,
@@ -295,7 +296,7 @@ def _pivot_single_model(
         for (tpl, inp, ev), val in grp.items():
             scores[tpl_idx[tpl], inp_idx[inp], 0, eval_idx[ev]] = val
         _check_missing(
-            scores[:, :, 0, 0],
+            scores,
             template_labels,
             input_labels,
             strict_complete_design=strict_complete_design,
@@ -316,7 +317,7 @@ def _pivot_single_model(
         if repair:
             report.run_nan_values_filled += _fill_missing_runs(scores)
         _check_missing(
-            scores[:, :, 0],
+            scores,
             template_labels,
             input_labels,
             strict_complete_design=strict_complete_design,
@@ -380,7 +381,7 @@ def _pivot_multi_model(
                         report.run_nan_values_filled += _fill_missing_runs(scores[p, :, :, :, k])
             for p, mdl in enumerate(model_labels):
                 _check_missing(
-                    scores[p, :, :, 0, 0],
+                    scores[p],
                     template_labels,
                     input_labels,
                     context=f"model '{mdl}'",
@@ -396,7 +397,7 @@ def _pivot_multi_model(
             scores[model_idx[mdl], tpl_idx[tpl], inp_idx[inp], 0, eval_idx[ev]] = val
         for p, mdl in enumerate(model_labels):
             _check_missing(
-                scores[p, :, :, 0, 0],
+                scores[p],
                 template_labels,
                 input_labels,
                 context=f"model '{mdl}'",
@@ -419,7 +420,7 @@ def _pivot_multi_model(
             report.run_nan_values_filled += _fill_missing_runs(scores)
         for p, mdl in enumerate(model_labels):
             _check_missing(
-                scores[p, :, :, 0],
+                scores[p],
                 template_labels,
                 input_labels,
                 context=f"model '{mdl}'",
@@ -460,29 +461,36 @@ def _fill_missing_runs(scores: np.ndarray) -> int:
 
 
 def _check_missing(
-    scores_2d: np.ndarray,
+    scores: np.ndarray,
     template_labels: list[str],
     input_labels: list[str],
     *,
     context: str = "",
     strict_complete_design: bool,
 ) -> None:
-    if not np.any(np.isnan(scores_2d)):
-        return
     if not strict_complete_design:
+        return
+
+    # Each model's axes are (prompt, input[, run[, evaluator]]).
+    missing_mask = np.isnan(scores)
+    if scores.ndim >= 3:
+        missing_mask = missing_mask.all(axis=2)
+    if scores.ndim == 4:
+        missing_mask = missing_mask.any(axis=2)
+    if not missing_mask.any():
         return
 
     missing_cells = [
         (str(tpl), str(inp))
         for i, tpl in enumerate(template_labels)
         for j, inp in enumerate(input_labels)
-        if np.isnan(scores_2d[i, j])
+        if missing_mask[i, j]
     ]
     missing = [f"  ({tpl!r}, {inp!r})" for tpl, inp in missing_cells]
     ctx = f" [{context}]" if context else ""
     raise MissingCellsError(
         f"Incomplete design{ctx}: {len(missing)} missing (prompt, input) combination(s).\n"
-        "All prompts must be evaluated on all inputs. You can either: "
+        "Each prompt and input needs at least one score per evaluator. You can either: "
         "(1) fill missing cells, (2) set strict_complete_design=False to keep NaNs, "
         "or (3) run analyze(..., method='lmm') for missing-aware modeling.\n"
         "Missing cells:\n"
