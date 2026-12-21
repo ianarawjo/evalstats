@@ -2710,6 +2710,19 @@ class TestKruskalTrueEffect:
         )
         assert r.corrected_estimate is not None and r.corrected_estimate > 0.9
 
+    def test_tied_judge_scores_still_use_ordered_human_labels(self):
+        groups = [np.ones(60) for _ in range(3)]
+        labels = [np.full(60, np.nan) for _ in groups]
+        for i, lab in enumerate(labels):
+            lab[:15] = i
+
+        r = kruskalwallis(*groups, groups_lab=labels, n_boot=200, rng=11, print_result=False)
+
+        assert np.isnan(r.statistic)
+        assert np.isnan(r.p_value)
+        assert r.corrected_estimate == pytest.approx(1.0)
+        assert r.corrected_p_value < 0.01
+
     def test_exact_tie_null_does_not_crash_and_accepts(self):
         """Companion to test_exact_ordering_does_not_crash_and_rejects: a
         fully-degenerate covariance under a genuine NULL (all groups
