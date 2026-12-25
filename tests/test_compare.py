@@ -709,6 +709,41 @@ def _run_matrix(df, prompt):
     return df[df.prompt == prompt].pivot(index="item", columns="run", values="score").to_numpy()
 
 
+@pytest.mark.parametrize("method", ["auto", "mj_floor", "bootstrap"])
+def test_binary_run_counts_preserve_signed_rank_ties(method):
+    # 1 - 2/3 and 1/3 - 0 differ in floating point. Both are one success.
+    scores = {"A": np.array([[1, 1, 1], [0, 0, 0]] * 11),
+              "B": np.array([[1, 1, 0], [1, 0, 0]] * 11)}
+    result = es.compare(scores, factors="model", method=method, n_bootstrap=200,
+                        pairwise_test="wilcoxon", simultaneous_ci=False)
+    pair = result.pairwise.get("A", "B")
+    assert pair.rank_biserial == 0.0
+    assert pair.p_value == 1.0
+    assert [r["band"] for r in result.rank_bands()] == [1, 1]
+
+
+def test_binary_signed_ranks_use_count_differences_in_both_directions():
+    from scipy.stats import rankdata, wilcoxon
+
+    df = _binary_runs_df(["A", "B"], runs=5)
+    diff = _run_matrix(df, "A").sum(axis=1) - _run_matrix(df, "B").sum(axis=1)
+    ranks = rankdata(abs(diff[diff != 0]))
+    expected = np.dot(np.sign(diff[diff != 0]), ranks) / ranks.sum()
+    result = es.compare(es.load_from(df), factors="prompt", pairwise_test="wilcoxon")
+    assert result.pairwise.get("A", "B").effect_size == pytest.approx(expected)
+    assert result.pairwise.get("B", "A").effect_size == pytest.approx(-expected)
+    assert result.pairwise.get("A", "B").p_value == pytest.approx(wilcoxon(diff).pvalue)
+
+
+def test_continuous_runs_keep_distinct_signed_ranks():
+    # Genuine small differences must survive even with equal numbers of runs.
+    scores = {"A": np.array([[0.2500000000001] * 3, [0.0] * 3] * 11),
+              "B": np.array([[0.0] * 3, [0.25] * 3] * 11)}
+    result = es.compare(scores, factors="model", method="bootstrap", n_bootstrap=200)
+    # Eleven positive ranks average 17, the eleven smaller negative ranks average 6.
+    assert result.pairwise.get("A", "B").effect_size == pytest.approx(11 / 23)
+
+
 def test_multirun_binary_pair_uses_every_run():
     from evalstats.core.resampling import bonett_price_paired_ci_multirun_shrunk
     df = _binary_runs_df(["A", "B"])
