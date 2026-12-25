@@ -235,6 +235,12 @@ def _block_mismatches(result, text: str) -> list[str]:
             # places and could disagree.
             es_api = pw.get(left, right).rank_biserial
             expect(_close(c["ES"], es_api), f"row {left}-{right} ES {c['ES']} vs {es_api}")
+            expect(sign * p["effect_size"]["value"] == es_api, f"row {left}-{right} structured ES vs {es_api}")
+
+    count = re.search(r"(?:Rough (?:guide|estimate): ~|[Tt]ry roughly )([\d,]+) inputs", text)
+    printed = int(count[1].replace(",", "")) if count else None
+    estimate = d["sample_size"]
+    expect(printed == (estimate["n_needed"] if estimate else None), f"input count {printed} vs {estimate}")
 
     ex, bands = _exec_rows(L), result.rank_bands()
     expect(ex is not None and len(ex) == len(bands), "leaderboard rows")

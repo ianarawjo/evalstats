@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Optional, Sequence
 
 import numpy as np
@@ -14,6 +15,7 @@ from ..config import get_alpha_ci
 from .paired import PairedDiffResult, PairwiseMatrix
 
 if TYPE_CHECKING:
+    from .bundles import AnalysisBundle
     from .types import MultiModelBenchmark
 
 BandCriterion = Literal["simultaneous_ci_excludes_zero", "corrected_p_below_alpha"]
@@ -47,6 +49,92 @@ def pair_significant(
     if criterion == "simultaneous_ci_excludes_zero":
         return bool(result.ci_low > 0 or result.ci_high < 0)
     return result.p_value is not None and bool(result.p_value < alpha)
+
+
+EFFECT_SIZE_CODE = "rank_biserial"
+EFFECT_SIZE_NAME = "rank-biserial correlation"
+
+
+def pair_effect_size(pair: PairedDiffResult) -> Optional[dict]:
+    """The reported signed effect in the stored a-minus-b orientation."""
+    value = pair.effect_size
+    if value is None or not np.isfinite(value):
+        return None
+    size = abs(value)
+    if size >= 0.5:
+        magnitude = "large"
+    elif size >= 0.3:
+        magnitude = "medium"
+    elif size >= 0.1:
+        magnitude = "small"
+    else:
+        magnitude = "negligible"
+    return {"value": value, "measure": EFFECT_SIZE_CODE, "name": EFFECT_SIZE_NAME, "magnitude": magnitude}
+
+
+@dataclass(frozen=True)
+class SampleSizeGuidance:
+    any_sig: bool
+    max_ci_half: float
+    max_gap: float
+    estimate: Optional[dict]
+
+
+def sample_size_guidance(
+    bundle: "AnalysisBundle", *, top_group: Sequence[str], alpha: float,
+    min_meaningful_diff: Optional[float],
+) -> Optional[SampleSizeGuidance]:
+    """The summary's rough input-count heuristic, not a power calculation."""
+    n = bundle.benchmark.n_inputs
+    pw = bundle.pairwise
+    if n < 2 or not pw.results or bundle.ppi_applied:
+        return None
+
+    def limits(pairs):
+        return (
+            max((float(p.ci_high) - float(p.ci_low)) / 2 for p in pairs),
+            max(abs(float(p.point_diff)) for p in pairs),
+        )
+
+    pairs = list(pw.results.values())
+    criterion = band_criterion(pw)
+    any_sig = any(pair_significant(p, criterion=criterion, alpha=alpha) for p in pairs)
+    half, gap = limits(pairs)
+    no_estimate = SampleSizeGuidance(any_sig, half, gap, None)
+    if not np.isfinite(half):
+        return no_estimate
+
+    # With significant differences, focus only on comparisons within a tied top band.
+    if any_sig:
+        top = set(top_group)
+        pairs = [p for p in pairs if p.template_a in top and p.template_b in top]
+        if not pairs:
+            return no_estimate
+        half, gap = limits(pairs)
+
+    def project(target_half: float) -> int:
+        return int(np.ceil(n * (half / max(target_half, 1e-12)) ** 2))
+
+    if min_meaningful_diff is not None:
+        if not np.isfinite(min_meaningful_diff):
+            return no_estimate
+        n_needed = project(min_meaningful_diff / 2)
+    elif any_sig:
+        n_needed = project(max(gap * 0.6, half * 0.4))
+    elif gap < half * 0.5:
+        # Halving the interval width takes roughly four times as many items.
+        n_needed = n * 4
+    else:
+        n_needed = max(project(max(gap * 0.6, half * 0.5)), int(n * 1.5))
+    if n_needed <= n:
+        return no_estimate
+    return SampleSizeGuidance(any_sig, half, gap, {
+        "n_items": n,
+        "target_gap": min_meaningful_diff,
+        "n_needed": n_needed,
+        "applies_to": "top_band" if any_sig else "all",
+        "basis": "min_meaningful_diff" if min_meaningful_diff is not None else "ci_width",
+    })
 
 
 def critical_difference_groups(

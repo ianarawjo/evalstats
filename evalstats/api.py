@@ -31,11 +31,15 @@ from evalstats.errors import AmbiguousLabelsError, InsufficientItemsError, Missi
 from evalstats._notes import collect_notes
 from evalstats.core.report import (
     CELL_LABEL_SEP,
+    EFFECT_SIZE_CODE,
+    EFFECT_SIZE_NAME,
     band_criterion,
     cell_levels,
     json_safe,
     leaderboard_order,
+    pair_effect_size,
     pair_significant,
+    sample_size_guidance,
     significance_bands,
     verdict,
     verdict_text,
@@ -630,7 +634,7 @@ class ComparisonResult:
 
         JSON-safe. Keys: ``evalstats_version``, ``design``, ``data_kind``,
         ``alpha``, ``mean_ci``, ``pairwise_ci`` (with ``simultaneous``),
-        ``p_values`` (``test`` and ``correction``), ``omnibus``,
+        ``effect_size``, ``p_values`` (``test`` and ``correction``), ``omnibus``,
         ``rank_bands`` (``criterion``), ``ppi`` and ``resampling``.
         """
         from evalstats import __version__
@@ -670,6 +674,7 @@ class ComparisonResult:
                     "name": _pretty_simultaneous_ci(pw.simultaneous_ci_method),
                 },
             },
+            "effect_size": {"code": EFFECT_SIZE_CODE, "name": EFFECT_SIZE_NAME},
             "p_values": {
                 "shown": bundle.p_value_method is not None,
                 "test": {"code": p_test, "name": P_TEST_NAMES.get(p_test, p_test)},
@@ -739,14 +744,19 @@ class ComparisonResult:
                 "pairwise": [
                     {"a": str, "b": str, "a_levels": {...}, "b_levels": {...},
                      "diff": float, "ci_low": float, "ci_high": float,
+                     "effect_size": {"value", "measure", "name", "magnitude"},
                      "significant": bool,   # the rank-band criterion
                      "p_value": float}
                 ],
+                "sample_size": {"n_items", "target_gap", "n_needed", "applies_to", "basis"},
                 "notes": [{"code", "message", "severity", "entities"}],
                 "methods": {...},           # see methods()
             }
 
-        See :meth:`rank_bands` for the entity fields.
+        See :meth:`rank_bands` for the entity fields. ``effect_size`` uses
+        the same a-minus-b orientation as ``diff`` and is ``None`` if undefined.
+        ``sample_size`` is the summary's rough estimate of the total input
+        count for the current view, or ``None`` when no count is suggested.
 
         Parameters
         ----------
@@ -761,6 +771,7 @@ class ComparisonResult:
                 "factors": self._factors,
                 "metric": self._metric,
                 "alpha": self._alpha,
+                "sample_size": None,
                 "note": "Multi-bundle result; use to_frame() for structured access.",
                 "notes": [n.to_dict() for n in self.notes],
                 "methods": self.methods(),
@@ -797,6 +808,7 @@ class ComparisonResult:
                 "a_levels": levels.get(str(a)),
                 "b_levels": levels.get(str(b)),
                 "diff": float(pair_result.point_diff),
+                "effect_size": pair_effect_size(pair_result),
                 "ci_low": float(pair_result.ci_low),
                 "ci_high": float(pair_result.ci_high),
                 "significant": pair_significant(pair_result, criterion=criterion, alpha=self._alpha),
@@ -805,6 +817,15 @@ class ComparisonResult:
                 pw_entry["p_value"] = float(pair_result.p_value)
             pw_list.append(pw_entry)
 
+        # The cross-model matrix has no guidance block. Its individual
+        # model and prompt views have their own estimates.
+        guidance = None
+        if self._mmb_view != "cross_model":
+            guidance = sample_size_guidance(
+                bundle, top_group=[r["label"] for r in band_rows if r["band"] == 1],
+                alpha=self._alpha, min_meaningful_diff=self._min_meaningful_diff,
+            )
+
         result: dict[str, Any] = {
             "factors": self._factors,
             "metric": self._metric,
@@ -812,6 +833,7 @@ class ComparisonResult:
             "order": [row["label"] for row in band_rows],
             "entities": entities,
             "pairwise": pw_list,
+            "sample_size": guidance.estimate if guidance else None,
             "notes": [n.to_dict() for n in self.notes],
             "methods": self.methods(),
         }
@@ -842,7 +864,8 @@ class ComparisonResult:
 
         * ``"entities"`` — one row per entity with mean, CI bounds, and (when
           ``show_rank_probabilities`` resolves to True) P(best).
-        * ``"pairwise"`` — one row per pairwise comparison.
+        * ``"pairwise"`` — one row per comparison, including signed
+          ``effect_size`` and ``effect_size_magnitude``.
         * ``"raw"`` — the filtered input data that was analyzed.
 
         Parameters
@@ -885,6 +908,7 @@ class ComparisonResult:
         criterion = band_criterion(pairwise)
         pw_rows: list[dict] = []
         for (a, b), pair_result in pairwise.results.items():
+            effect = pair_effect_size(pair_result)
             row_pw: dict[str, Any] = {
                 "a": str(a),
                 "b": str(b),
@@ -895,6 +919,8 @@ class ComparisonResult:
             }
             if pair_result.p_value is not None:
                 row_pw["p_value"] = float(pair_result.p_value)
+            row_pw["effect_size"] = effect["value"] if effect else None
+            row_pw["effect_size_magnitude"] = effect["magnitude"] if effect else None
             pw_rows.append(row_pw)
         frames["pairwise"] = pd.DataFrame(pw_rows)
 

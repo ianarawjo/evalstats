@@ -20,6 +20,7 @@ from .report import (
     clear_winner,
     critical_difference_groups,
     leaderboard_order,
+    sample_size_guidance,
     significance_bands,
     verdict,
     verdict_text,
@@ -4025,23 +4026,29 @@ def _print_next_steps_guidance(
 
     N = bundle.benchmark.n_inputs
     n_runs = bundle.benchmark.n_runs
-    pair_results = list(bundle.pairwise.results.values())
-    if not pair_results or N < 2:
+    # Entity-level grouping — mirrors the executive summary leaderboard
+    labels = list(bundle.labels)
+    means = bundle.robustness.mean
+    sort_idx = leaderboard_order(means)
+    labels_sorted = [labels[i] for i in sort_idx]
+    label_to_group = _assign_significance_groups(bundle.pairwise, labels_sorted, alpha=alpha)
+
+    groups: dict[str, list[str]] = {}
+    for lbl in labels_sorted:
+        g = label_to_group.get(lbl, "?")
+        groups.setdefault(g, []).append(lbl)
+    group_ids = sorted(groups.keys(), key=lambda g: int(g[1:]) if g[1:].isdigit() else 999)
+    top_group = groups.get("#1", [])
+    n_entities = len(labels_sorted)
+
+    guidance = sample_size_guidance(
+        bundle, top_group=top_group, alpha=alpha, min_meaningful_diff=min_meaningful_diff,
+    )
+    if guidance is None:
         return
-
-    use_ci_for_sig = bundle.pairwise.simultaneous_ci_method is not None
-
-    def _is_sig(r) -> bool:
-        if use_ci_for_sig:
-            return float(r.ci_low) > 0 or float(r.ci_high) < 0
-        return float(r.p_value) < alpha
-
-    any_sig = any(_is_sig(r) for r in pair_results)
-
-    ci_halves = [(float(r.ci_high) - float(r.ci_low)) / 2.0 for r in pair_results]
-    gaps = [abs(float(r.point_diff)) for r in pair_results]
-    max_ci_half = max(ci_halves)
-    max_gap = max(gaps)
+    any_sig = guidance.any_sig
+    max_ci_half, max_gap = guidance.max_ci_half, guidance.max_gap
+    n_needed = guidance.estimate["n_needed"] if guidance.estimate else None
 
     if not np.isfinite(max_ci_half):
         # An unbounded interval -- paired._degenerate_pair_ci reports
@@ -4059,21 +4066,6 @@ def _print_next_steps_guidance(
         print("  More inputs won't resolve that on their own -- pass")
         print("  score_range=(min, max) to get a finite interval.")
         return
-
-    # Entity-level grouping — mirrors the executive summary leaderboard
-    labels = list(bundle.labels)
-    means = bundle.robustness.mean
-    sort_idx = leaderboard_order(means)
-    labels_sorted = [labels[i] for i in sort_idx]
-    label_to_group = _assign_significance_groups(bundle.pairwise, labels_sorted, alpha=alpha)
-
-    groups: dict[str, list[str]] = {}
-    for lbl in labels_sorted:
-        g = label_to_group.get(lbl, "?")
-        groups.setdefault(g, []).append(lbl)
-    group_ids = sorted(groups.keys(), key=lambda g: int(g[1:]) if g[1:].isdigit() else 999)
-    top_group = groups.get("#1", [])
-    n_entities = len(labels_sorted)
 
     # Run-fraction lever (seed variance)
     sv = bundle.seed_variance
@@ -4114,32 +4106,13 @@ def _print_next_steps_guidance(
 
         # If the top group is tied, suggest a lever to separate them
         if len(top_group) > 1:
-            top_set = set(top_group)
-            top_ci_halves = [
-                (float(r.ci_high) - float(r.ci_low)) / 2.0
-                for r in pair_results
-                if r.template_a in top_set and r.template_b in top_set
-            ]
-            top_gaps = [
-                abs(float(r.point_diff))
-                for r in pair_results
-                if r.template_a in top_set and r.template_b in top_set
-            ]
-            if top_ci_halves:
-                focus_ci_half = max(top_ci_halves)
-                focus_gap = max(top_gaps) if top_gaps else focus_ci_half
+            print()
+            print(f"  If you need to pick between the top {len(top_group)}, more inputs could help.")
+            if n_needed is not None:
                 if min_meaningful_diff is not None:
-                    target_half = min_meaningful_diff / 2.0
+                    print(f"    How many more? Rough estimate: ~{n_needed:,} inputs to detect a gap of {min_meaningful_diff:g}.")
                 else:
-                    target_half = max(focus_gap * 0.6, focus_ci_half * 0.4)
-                n_needed = int(np.ceil(N * (focus_ci_half / max(target_half, 1e-12)) ** 2))
-                print()
-                print(f"  If you need to pick between the top {len(top_group)}, more inputs could help.")
-                if n_needed > N:
-                    if min_meaningful_diff is not None:
-                        print(f"    How many more? Rough estimate: ~{n_needed:,} inputs to detect a gap of {min_meaningful_diff:g}.")
-                    else:
-                        print(f"    How many more? Rough estimate: ~{n_needed:,} inputs (from {N:,} now).")
+                    print(f"    How many more? Rough estimate: ~{n_needed:,} inputs (from {N:,} now).")
 
         print()
         print(f"  All results reflect the specific inputs tested here — different inputs")
@@ -4153,9 +4126,7 @@ def _print_next_steps_guidance(
         print(f"  similarly, though differences may just be too small to see at this scale.")
         print()
         if min_meaningful_diff is not None:
-            target_half = min_meaningful_diff / 2.0
-            n_needed = int(np.ceil(N * (max_ci_half / max(target_half, 1e-12)) ** 2))
-            if n_needed > N:
+            if n_needed is not None:
                 print(f"  How you might get more certain if there's a difference: more inputs.")
                 print(f"  To have a reasonable shot at detecting a gap of {min_meaningful_diff:g},")
                 print(f"  try roughly {n_needed:,} inputs (from {N:,} now).")
@@ -4163,10 +4134,9 @@ def _print_next_steps_guidance(
                 print(f"  At {N:,} inputs, you'd likely detect a gap of {min_meaningful_diff:g} if it existed.")
                 print(f"  More data probably won't change the picture much.")
         else:
-            n_needed_rough = N * 4
             print(f"  How you might get more certain if there's a difference: more inputs. At {N:,}, gaps smaller than ~{2*max_ci_half:.3f}")
             print(f"  are generally invisible to this test.")
-            print(f"  Rough guide: ~{n_needed_rough:,} inputs could resolve gaps as small as ±{max_ci_half/2:.3f}.")
+            print(f"  Rough guide: ~{n_needed:,} inputs could resolve gaps as small as ±{max_ci_half/2:.3f}.")
         if run_fraction is not None and run_fraction > 0.3:
             print()
             print(f"  Run-to-run variability accounts for ~{100*run_fraction:.0f}% of total variance.")
@@ -4182,18 +4152,13 @@ def _print_next_steps_guidance(
         print()
         print(f"  How you might get more certain if there's a difference: more inputs.")
         if min_meaningful_diff is not None:
-            target_half = min_meaningful_diff / 2.0
-            n_needed = int(np.ceil(N * (max_ci_half / max(target_half, 1e-12)) ** 2))
-            if n_needed > N:
+            if n_needed is not None:
                 print(f"  To reliably detect a gap of {min_meaningful_diff:g},")
                 print(f"  try roughly {n_needed:,} inputs (from {N:,} now).")
             else:
                 print(f"  Your current N may already be enough to detect a gap of {min_meaningful_diff:g}.")
                 print(f"  The observed pattern could be real — more inputs might confirm it.")
         else:
-            target_half = max(max_gap * 0.6, max_ci_half * 0.5)
-            n_needed = int(np.ceil(N * (max_ci_half / max(target_half, 1e-12)) ** 2))
-            n_needed = max(n_needed, int(N * 1.5))
             print(f"  Try roughly {n_needed:,} inputs (from {N:,} now) to see if the gaps hold.")
         if run_fraction is not None and run_fraction > 0.3:
             print()
