@@ -148,6 +148,10 @@ If your columns don't match any alias above, remap them explicitly: `es.load_fro
 
 The returned `result` is a `ComparisonResult`. Besides `.summary()`, it has `.to_frame()` / `.to_dict()` for programmatic access, `.plot(method="forest" | "bar" | "cd" | "pareto")` for charts, and `.disagreements()` to surface the items entities disagree on most. For front ends, `.rank_bands()`, `.methods()` and `.notes` return what `.summary()` shows as JSON-safe data (all embedded in `.to_dict()`), and `compare()` raises typed errors (`InsufficientItemsError`, `MissingCellsError`, `TooFewGroupsError`, `AmbiguousLabelsError`).
 
+For paired comparisons, each entry in `result.to_dict()["pairwise"]` includes the signed rank-biserial `effect_size` (a − b) and its magnitude. The corresponding columns in `result.to_frame()["pairwise"]` are `effect_size` and `effect_size_magnitude`.
+
+When the summary suggests an input count for the current view, `result.to_dict()["sample_size"]` gives the same rough estimate. `n_needed` is the **total** number of inputs, including the `n_items` already tested. `applies_to` identifies the tied top band or all entities. Without a suggested count, `sample_size` is `None`.
+
 <details>
 <summary><strong>Advanced: raw score arrays (low-level engine)</strong></summary>
 

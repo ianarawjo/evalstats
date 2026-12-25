@@ -114,6 +114,7 @@ def test_two_factor_levels_survive_the_label_separator():
     result = _compare(_two_factor_df(["gpt / 4o", "claude"], ["terse", "long / detailed"]),
                       factors=["model", "prompt"])
     d = result.to_dict()
+    assert d["sample_size"] is None  # the cross-model matrix has no estimate
     assert d["entities"]["gpt / 4o / long / detailed"]["levels"] == {"model": "gpt / 4o", "prompt": "long / detailed"}
     for pair in d["pairwise"]:
         assert pair["a_levels"] == d["entities"][pair["a"]]["levels"]
@@ -150,6 +151,7 @@ def test_to_dict_turns_non_finite_values_into_none():
     entry = next(p for p in d["pairwise"] if (p["a"], p["b"]) == key)
     assert entry["ci_low"] is None and entry["ci_high"] is None
     assert entry["significant"] is False
+    assert d["sample_size"] is None
     assert d["entities"][result.labels[0]]["ci_low"] is None
 
 
@@ -358,3 +360,69 @@ def test_own_p_test_codes(test_method, code):
 def test_import_does_not_load_matplotlib():
     code = "import sys, evalstats; assert 'matplotlib' not in sys.modules; evalstats.plot_ci_forest"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# ── effect sizes and sample-size guidance ───────────────────────────────────
+
+def test_pair_effects_match_the_analysis_and_frame():
+    result = _compare(_df({"a": 0, "b": 0.05, "c": 0.23}), factors="model")
+    d = result.to_dict()
+    method = {"code": "rank_biserial", "name": "rank-biserial correlation"}
+    assert result.methods()["effect_size"] == method
+    rows = result.to_frame()["pairwise"].set_index(["a", "b"])
+    for pair in d["pairwise"]:
+        key = pair["a"], pair["b"]
+        value = result.pairwise.results[key].effect_size
+        assert pair["effect_size"] == {
+            "value": value, "measure": method["code"], "name": method["name"],
+            "magnitude": rows.loc[key, "effect_size_magnitude"],
+        }
+        assert rows.loc[key, "effect_size"] == value
+    assert rows.loc[("a", "c"), "effect_size"] < -0.5
+
+
+@pytest.mark.parametrize("value, magnitude", [
+    (0.0, "negligible"), (-0.1, "small"), (0.3, "medium"), (-0.5, "large"), (np.nan, None),
+])
+def test_reported_effect_uses_corrected_value_and_absolute_magnitude(value, magnitude):
+    result = _compare(_df({"a": 0, "b": 0.02}), factors="model")
+    pair = next(iter(result.pairwise.results.values()))
+    pair.ppi_rank_biserial = value
+    d = result.to_dict()
+    json.dumps(d, allow_nan=False)
+    effect = d["pairwise"][0]["effect_size"]
+    row = result.to_frame()["pairwise"].iloc[0]
+    if magnitude is None:
+        assert effect is None and pd.isna(row.effect_size) and pd.isna(row.effect_size_magnitude)
+    else:
+        assert effect["value"] == row.effect_size == value
+        assert effect["magnitude"] == row.effect_size_magnitude == magnitude
+
+
+@pytest.mark.parametrize("shifts, gap, scope", [
+    ({"a": 0, "b": 0.02}, None, "all"),  # gaps small relative to uncertainty
+    ({"a": 0, "b": 0.05, "c": 0.1}, None, "all"),  # near the margin
+    ({"a": 0, "b": 0.02}, 0.015, "all"),
+    ({"a": 0, "b": 0.23, "c": 0.23}, None, "top_band"),
+    ({"a": 0, "b": 0.23, "c": 0.23}, 0.015, "top_band"),
+    ({"a": 0, "b": 0.02}, 1.0, None),  # already enough inputs
+    ({"a": 0, "b": 0.23}, None, None),  # clear winner
+])
+def test_sample_size_matches_printed_total(shifts, gap, scope):
+    result = _compare(_df(shifts), factors="model", min_meaningful_diff=gap)
+    estimate = result.to_dict()["sample_size"]
+    printed = re.search(r"(?:Rough (?:guide|estimate): ~|[Tt]ry roughly )([\d,]+) inputs", _summary_text(result))
+    if scope is None:
+        assert estimate is None and printed is None
+        return
+    assert printed
+    assert estimate == {
+        "n_items": 40, "target_gap": gap, "n_needed": int(printed[1].replace(",", "")),
+        "applies_to": scope, "basis": "min_meaningful_diff" if gap is not None else "ci_width",
+    }
+    if gap is not None:
+        pairs = result.pairwise.results.values()
+        if scope == "top_band":
+            pairs = [result.pairwise.get("b", "c")]
+        half = max((p.ci_high - p.ci_low) / 2 for p in pairs)
+        assert estimate["n_needed"] == int(np.ceil(40 * (half / (gap / 2)) ** 2))
