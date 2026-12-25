@@ -110,6 +110,15 @@ def _warn_bayes_binary_large_n(n_inputs: int, *, stacklevel: int = 4) -> None:
     )
 
 
+def _binary_run_counts(a: np.ndarray, b: np.ndarray) -> Optional[np.ndarray]:
+    """Exact success-count differences for complete binary runs."""
+    if a.ndim != 2 or a.shape != b.shape or a.shape[1] < 3:
+        return None
+    if not (np.all((a == 0) | (a == 1)) and np.all((b == 0) | (b == 1))):
+        return None
+    return np.count_nonzero(a, axis=1) - np.count_nonzero(b, axis=1)
+
+
 def _rank_biserial(diffs: np.ndarray) -> float:
     """Rank biserial correlation for paired differences.
 
@@ -250,15 +259,24 @@ class PairedDiffResult:
         default=None, repr=False, compare=False,
     )
 
+    # Subtracting run means can split ties, e.g. 1 - 2/3 versus 1/3 - 0.
+    # Only signed ranks use counts. All CI calculations stay on the score scale.
+    _count_diffs: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         if self.p_test is None:
             self.p_test = own_p_test(self.test_method, self.statistic)
 
     @property
+    def _signed_rank_diffs(self) -> np.ndarray:
+        return self.per_input_diffs if self._count_diffs is None else self._count_diffs
+
+    @property
     def rank_biserial(self) -> float:
         """Rank biserial correlation for paired differences.
 
-        Computed from ``per_input_diffs`` via the signed-rank decomposition:
+        Uses per-input differences (exact count differences for repeated
+        binary runs with a common denominator) in the signed-rank decomposition:
         rank absolute non-zero differences, then return (R+ − R−) / (R+ + R−).
         Range is [−1, 1].  Interpretation guidelines (Kerby, 2014):
         small ≈ 0.1, medium ≈ 0.3, large ≈ 0.5.
@@ -267,7 +285,7 @@ class PairedDiffResult:
         """
         if self.ppi_rank_biserial is not None:
             return self.ppi_rank_biserial
-        return _rank_biserial(self.per_input_diffs)
+        return _rank_biserial(self._signed_rank_diffs)
 
     @property
     def effect_size(self) -> float:
@@ -453,6 +471,7 @@ class PairwiseMatrix:
                 test_method=r.test_method,
                 n_inputs=r.n_inputs,
                 per_input_diffs=-r.per_input_diffs,
+                _count_diffs=None if r._count_diffs is None else -r._count_diffs,
                 n_runs=r.n_runs,
                 statistic=r.statistic,
                 p_test=r.p_test,
@@ -718,6 +737,7 @@ def pairwise_differences(
             test_method=test_name,
             n_inputs=len(diffs),
             per_input_diffs=diffs,
+            _count_diffs=_binary_run_counts(scores[idx_a], scores[idx_b]),
             n_runs=n_runs,
             statistic=statistic,
             agreement_mcc=agr_mcc,
@@ -1428,6 +1448,7 @@ def _pairwise_diffs_seeded(
         test_method=test_name,
         n_inputs=M,
         per_input_diffs=cell_diffs,
+        _count_diffs=_binary_run_counts(scores_a, scores_b),
         n_runs=R,
         statistic=statistic,
         agreement_mcc=agr_mcc,
@@ -2942,7 +2963,7 @@ def all_pairwise(
     elif chosen == "wilcoxon":
         if resolved_correction == "romano_wolf":
             applied_correction = "shaffer"
-        final_p = _corrected({p: _wilcoxon_p(results[p].per_input_diffs) for p in pairs}, applied_correction)
+        final_p = _corrected({p: _wilcoxon_p(results[p]._signed_rank_diffs) for p in pairs}, applied_correction)
         pair_test = "wilcoxon_signed_rank"
     elif rw_pvalues is not None:
         final_p = {p: float(rw_pvalues[p]) for p in pairs}

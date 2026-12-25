@@ -171,7 +171,7 @@ import scipy.stats as scipy_stats
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     from evalstats.core.paired import (
-        pairwise_differences, all_pairwise, friedman_nemenyi,
+        pairwise_differences, all_pairwise, friedman_nemenyi, _binary_run_counts,
         _bonferroni_simultaneous_cis, _simultaneous_cis_router, _max_stat_simultaneous_cis,
     _calibrated_joint_simultaneous_cis,
         _sidak_simultaneous_cis, _joint_bootstrap_scaled_simultaneous_cis,
@@ -670,7 +670,8 @@ def _pairwise_pvalue(a: np.ndarray, b: np.ndarray, method: str, n_bootstrap: int
     diffs = a.mean(axis=1) - b.mean(axis=1)
 
     if method == WILCOXON.name:
-        return _safe_wilcoxon_p(diffs)
+        counts = _binary_run_counts(a, b)
+        return _safe_wilcoxon_p(diffs if counts is None else counts)
     if method == PAIRED_T.name:
         return _safe_paired_t_p(diffs)
 
